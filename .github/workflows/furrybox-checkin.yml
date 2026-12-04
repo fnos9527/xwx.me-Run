@@ -25,13 +25,13 @@ jobs:
           FB_PASSWORD: ${{ secrets.FB_PASSWORD }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          WALLET_URL: "https://box.transfur.io/"   # 新域名（截图里的地址）；以后网站再换只改这里
         run: |
           cat > checkin.py <<'PY'
           import os, re, time, datetime, requests
           from playwright.sync_api import sync_playwright
 
-          LOGIN_URL = "https://id.furry.box/"
-          WALLET_URL = "https://my.furry.box/wallet"
+          WALLET_URL = os.environ.get("WALLET_URL") or "https://box.transfur.io/"
           EMAIL, PWD = os.environ["FB_EMAIL"], os.environ["FB_PASSWORD"]
           TG_TOKEN, TG_CHAT = os.environ.get("TG_BOT_TOKEN", ""), os.environ.get("TG_CHAT_ID", "")
 
@@ -44,11 +44,11 @@ jobs:
                   except Exception as e:
                       print("TG 发送失败:", e)
 
-          # 读取 “BOXES BALANCE” 下面的数字
+          # 读取积分：先找 “BOXES BALANCE” 下面的数字；找不到就读右上角 “90 boxes”
           READ_BAL = r"""
           () => {
             const isLabel = s => /^boxes\s*(balance|余额|残高)$/i.test(s.trim());
-            const labels = [...document.querySelectorAll('*')].filter(e => e.children.length === 0 && isLabel(e.textContent));
+            const labels = [...document.querySelectorAll('*')].filter(e => e.children.length === 0 && isLabel(e.innerText || ''));
             for (const lb of labels) {
               let card = lb;
               for (let i = 0; i < 5 && card; i++) {
@@ -61,10 +61,41 @@ jobs:
                 }
               }
             }
+            const els = [...document.querySelectorAll('*')].filter(e =>
+              e.children.length <= 2 && /^[\d,]+(\.\d+)?\s*boxes$/i.test((e.innerText || '').trim()));
+            for (const e of els) {
+              const m = e.innerText.trim().match(/^([\d,]+(\.\d+)?)/);
+              if (m) return Number(m[1].replace(/,/g, ''));
+            }
             return null;
           }
           """
           CHECKIN_BTN = re.compile(r"check|签到|チェックイン", re.I)
+
+          def has_login_form(page):
+              pw = page.locator("input[type=password]")
+              return pw.count() > 0 and pw.first.is_visible()
+
+          def do_login(page):
+              print("检测到登录表单，开始登录，当前地址:", page.url)
+              page.locator("input[type=email], #loginEmail, input[name=email], input[type=text]").first.fill(EMAIL)
+              page.locator("input[type=password]").first.fill(PWD)
+              sub = page.locator("#loginSubmit")
+              if sub.count():
+                  sub.first.click()
+              else:
+                  page.locator("button[type=submit]").first.click()
+              try:
+                  page.wait_for_function("() => !document.querySelector('input[type=password]')", timeout=30000)
+              except Exception:
+                  err = ""
+                  if page.locator("#loginError").count():
+                      err = page.locator("#loginError").inner_text().strip()
+                  raise RuntimeError("登录失败：" + (err or "登录后页面没变化"))
+              try:
+                  page.wait_for_load_state("networkidle", timeout=30000)
+              except Exception:
+                  pass
 
           def read_balance(page):
               for _ in range(30):
@@ -78,13 +109,20 @@ jobs:
               return page.locator("button").filter(has_text=CHECKIN_BTN).first
 
           def visible_toasts(page):
-              # 收集页面上弹出的提示文字
-              txt = page.evaluate(r"""() => [...document.querySelectorAll('[role=alert],[role=status],[class*=toast],[class*=Toast],[class*=notice],[class*=snack]')]
+              return page.evaluate(r"""() => [...document.querySelectorAll('[role=alert],[role=status],[class*=toast],[class*=Toast],[class*=notice],[class*=snack]')]
                   .filter(e => e.offsetParent !== null).map(e => e.innerText.trim()).filter(Boolean).join(' / ')""")
-              return txt
 
           def fmt(x):
               return int(x) if float(x).is_integer() else x
+
+          def dump_debug(page):
+              # 出错时把现场打印到日志，方便看到底停在哪个页面
+              try:
+                  print("【调试】当前地址:", page.url)
+                  print("【调试】页面标题:", page.title())
+                  print("【调试】页面文字前 800 字:\n", page.inner_text("body")[:800])
+              except Exception as e:
+                  print("【调试】读取页面失败:", e)
 
           def main():
               with sync_playwright() as p:
@@ -94,37 +132,39 @@ jobs:
                                       viewport={"width": 1400, "height": 900})
                   page = ctx.new_page()
                   try:
-                      # 1. 登录
-                      page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
-                      page.fill("#loginEmail", EMAIL)
-                      page.fill("#loginPassword", PWD)
-                      page.click("#loginSubmit")
+                      # 1. 直接打开钱包页；如果被要求登录，就在出现的登录页登录，然后回到钱包页
+                      page.goto(WALLET_URL, wait_until="domcontentloaded", timeout=60000)
                       try:
-                          page.wait_for_url(lambda u: "id.furry.box" not in u, timeout=30000)
+                          page.wait_for_load_state("networkidle", timeout=20000)
                       except Exception:
-                          err = ""
-                          if page.locator("#loginError").count():
-                              err = page.locator("#loginError").inner_text().strip()
-                          raise RuntimeError("登录失败：" + (err or "登录后没有跳转"))
-                      page.wait_for_load_state("networkidle")
+                          pass
+                      time.sleep(2)
+                      if has_login_form(page):
+                          do_login(page)
+                          page.goto(WALLET_URL, wait_until="domcontentloaded", timeout=60000)
+                          try:
+                              page.wait_for_load_state("networkidle", timeout=20000)
+                          except Exception:
+                              pass
+                          time.sleep(2)
+                          if has_login_form(page):
+                              raise RuntimeError("登录后再次打开钱包页，仍然要求登录")
+                      print("钱包页地址:", page.url)
 
-                      # 2. 打开钱包页，记录签到前积分
-                      page.goto(WALLET_URL, wait_until="networkidle", timeout=60000)
-                      if "id.furry.box" in page.url:
-                          raise RuntimeError("打开钱包页时被要求重新登录")
+                      # 2. 记录签到前积分
                       before = read_balance(page)
                       print("签到前积分:", before)
 
-                      # 3. 点“Check in for 5 boxes”
+                      # 3. 点 “Check in for 5 boxes”
                       btn = checkin_btn(page)
                       btn.wait_for(state="visible", timeout=20000)
                       btn_text_before = btn.inner_text().strip()
                       toast = ""
                       btn_text_click = btn_text_before
                       if btn.is_enabled():
-                          h = btn.element_handle()       # 记住这个按钮本身，点击后文字变了也能读到
+                          h = btn.element_handle()
                           btn.click()
-                          # 点击后（刷新前）等按钮文字变化，最多 15 秒；跳过“Checking in…/签到中…”这种过渡状态
+                          # 点击后（刷新前）等按钮文字变化，最多 15 秒；记录页面提示
                           for _ in range(30):
                               time.sleep(0.5)
                               try:
@@ -144,15 +184,16 @@ jobs:
 
                       # 4. 刷新网页，再看积分
                       time.sleep(2)
-                      page.reload(wait_until="networkidle")
+                      page.reload(wait_until="domcontentloaded")
+                      try:
+                          page.wait_for_load_state("networkidle", timeout=20000)
+                      except Exception:
+                          pass
                       after = read_balance(page)
                       gain = after - before
 
                       now = (datetime.datetime.utcnow() + datetime.timedelta(hours=8)).strftime("%Y-%m-%d %H:%M")
-                      if gain > 0:
-                          head = "✅ FurryBox 签到成功"
-                      else:
-                          head = "⚠️ FurryBox 签到后积分没有增加"
+                      head = "✅ FurryBox 签到成功" if gain > 0 else "⚠️ FurryBox 签到后积分没有增加"
                       msg = (f"{head}（{now}）\n"
                              f"账号：{EMAIL}\n"
                              f"签到前积分：{fmt(before)}\n"
@@ -164,9 +205,10 @@ jobs:
                           msg += f"\n网站提示：{toast[:200]}"
                       tg(msg)
                   except Exception as e:
-                      tg(f"❌ FurryBox 签到失败\n账号：{EMAIL}\n原因：{str(e)[:300]}")
+                      dump_debug(page)
+                      tg(f"❌ FurryBox 签到失败\n账号：{EMAIL}\n原因：{str(e)[:300]}\n停在：{page.url}")
                       try:
-                          page.screenshot(path="error.png", timeout=15000)
+                          page.screenshot(path="error.png", timeout=15000, full_page=True)
                       except Exception:
                           pass
                       raise
